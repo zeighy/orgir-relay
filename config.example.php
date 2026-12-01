@@ -49,7 +49,7 @@ return [
     'enhance' => [
         'enabled' => true,
         'model' => 'anthropic/claude-haiku-5.5',
-        'reasoning_effort' => 'none',   // '' = don't send it (use that for models that reject 'none')
+        'reasoning_effort' => 'low',    // 'low' follows the length rules better than 'none'; '' = don't send it
         'max_tokens' => 1500,
         'timeout' => 45,                // seconds; no retries
         // 'instructions' => '...',     // replaces the built-in system prompt
