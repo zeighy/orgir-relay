@@ -29,6 +29,7 @@ Optional: a URL prefix (`bin/nginx-conf.sh example.com /relay`), `--http` for pl
 | `GET /health` | no | liveness |
 | `GET /models` | yes | allowed models/options |
 | `POST /generate` | yes | JSON `{prompt, model?, n?, aspect_ratio?, response_mode?, input_images?}` or `multipart/form-data` with the same fields plus image files |
+| `POST /enhance` | yes | rewrite a basic image prompt: JSON `{prompt, aspect_ratio?, reference_images?}` (a count) returns `{prompt}` |
 | `GET /images/{file}` | yes | download saved image |
 | `POST /speech` | yes | text to speech (mp3): JSON `{input, model?, voice?, response_mode?, speed?, elevenlabs?}` |
 | `GET /audio/{file}` | yes | download saved speech |
@@ -74,6 +75,10 @@ Uploaded and inline images are checked against the actual bytes (PNG, JPEG, WebP
 ```
 curl -X POST http://127.0.0.1:8080/generate -H "Authorization: Bearer imgr_..." -F prompt="make the sky purple" -F image=@photo.jpg
 ```
+
+## Prompt enhancement
+
+`POST /enhance` sends a basic image prompt to a text model on OpenRouter (`enhance.model`, default `anthropic/claude-haiku-5.5`) and returns a more detailed version; nothing is generated. The image test page has an **Enhance my prompt** button for it, with **Undo**. It is on by default, even if `config.php` has no `enhance` section; set `enhance.enabled` to `false` to turn it off. It uses the token's rate limit, concurrency limit and daily budget (a token already at its concurrency limit gets `429 too_many_jobs`), runs only the local keyword / regex filter below (on your prompt and on the rewrite) when moderation is on, never the second opinion, which still applies at `/generate`, and is recorded in `/history`.
 
 ## Moderation
 

@@ -32,13 +32,18 @@ if (isset($_GET['ui'])) {
   </div>
   <label for="prompt">Prompt</label>
   <textarea id="prompt" required></textarea>
+  <div id="enhrow" hidden>
+    <button type="button" class="s" id="enhance">Enhance my prompt</button>
+    <button type="button" class="s" id="undo" hidden>Undo</button>
+    <span id="enhmsg" class="mut" role="status"></span>
+  </div>
   <label>Reference images (up to 4)</label>
   <div class="row">
     <?php for ($i = 1; $i <= MAX_FILES; $i++): ?>
       <div><input type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="file"></div>
     <?php endfor; ?>
   </div>
-  <button type="submit">Generate</button>
+  <button type="submit" id="go">Generate</button>
 </form>
 <div id="jobs"></div>
 
@@ -161,12 +166,47 @@ if (isset($_GET['ui'])) {
         sel.innerHTML = '';
         sel.dataset.def = j.default_model || '';
         info = j.local_model_info || {};
+        document.getElementById('enhrow').hidden = !j.prompt_enhancement;
         var list = Array.isArray(j.models) ? j.models : [j.default_model];
         opt(sel, '', 'Default (' + (j.default_model || '?') + ')');
         list.forEach(function (m) { if (m) opt(sel, m, m + (info[m] ? ' (local)' : '')); });
         syncQuality();
       })
       .catch(function (e) { sel.innerHTML = ''; opt(sel, '', 'Default (could not load models: ' + e.message + ')'); });
+  })();
+
+  // "Enhance my prompt": POST /enhance rewrites the text in place; Undo brings back what the user wrote.
+  (function () {
+    var box = document.getElementById('prompt'), btn = document.getElementById('enhance'), undo = document.getElementById('undo');
+    var go = document.getElementById('go'), msg = document.getElementById('enhmsg');
+    var original = '', enhanced = null;
+    function say(text, bad) { msg.textContent = text; msg.className = bad ? 'err' : 'mut'; }
+    function busy(on) { btn.disabled = go.disabled = undo.disabled = box.readOnly = on; }
+    btn.addEventListener('click', function () {
+      var text = box.value;
+      if (!text.trim()) { say('Type a prompt first.', true); box.focus(); return; }
+      var body = { prompt: text, aspect_ratio: document.getElementById('aspect').value.trim(), reference_images: 0 };
+      document.querySelectorAll('.file').forEach(function (inp) { if (inp.files[0]) body.reference_images++; });
+      busy(true); say('Enhancing...');
+      fetch(BASE + '/enhance', { method: 'POST', body: JSON.stringify(body),
+          headers: { Authorization: 'Bearer ' + window.RELAY_TOKEN, 'Content-Type': 'application/json' } })
+        .then(readJson)
+        .then(function (r) {
+          var j = r.json;
+          if (r.status !== 200 || !j || !j.prompt) {
+            throw new Error((j && j.error && j.error.message) || 'HTTP ' + r.status);
+          }
+          if (text !== enhanced) original = text; // enhancing again keeps the user's own text for Undo
+          box.value = enhanced = j.prompt;
+          undo.hidden = false;
+          say('Enhanced. Review it, then Generate.');
+        })
+        .catch(function (e) { say('Could not enhance: ' + e.message, true); })
+        .then(function () { busy(false); });
+    });
+    undo.addEventListener('click', function () {
+      box.value = original; enhanced = null; undo.hidden = true; say('Original restored.');
+    });
   })();
 
   document.getElementById('f').addEventListener('submit', function (ev) {
@@ -234,6 +274,8 @@ if (isset($_GET['ui'])) {
   #login { max-width:420px; }
   .err { color:var(--bad); margin-top:8px; }
   button.s { margin:0; padding:2px 10px; background:none; color:var(--fg); }
+  button:disabled { opacity:.5; cursor:default; }
+  #enhrow { margin-top:6px; } #enhmsg.err { font-size:13px; }
   .job { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:12px; margin-top:16px; }
   .job h3 { margin:0 0 4px; font-size:15px; } .mut { color:var(--mut); font-size:13px; }
   .st-failed, .st-rejected, .st-error { color:var(--bad); } .st-done { color:var(--ok); }
