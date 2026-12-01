@@ -43,6 +43,18 @@ return [
         'allow_input_image_urls' => true,
     ],
 
+    // ---- Prompt enhancement (POST /enhance, "Enhance my prompt" on the test page) ----
+    // A text model on OpenRouter rewrites a basic image prompt. On by default, also when this section is missing.
+    // Counts against the token's rate limit, concurrency limit and daily budget. With moderation on, only the keyword filter runs (no second opinion).
+    'enhance' => [
+        'enabled' => true,
+        'model' => 'anthropic/claude-haiku-5.5',
+        'reasoning_effort' => 'none',   // '' = don't send it (use that for models that reject 'none')
+        'max_tokens' => 1500,
+        'timeout' => 45,                // seconds; no retries
+        // 'instructions' => '...',     // replaces the built-in system prompt
+    ],
+
     // ---- Local image generation (mlx-serve, OpenAI-compatible) --------------
     // When the requested "model" is listed under one of the endpoints, /generate is served by
     // POST {base_url}/images/generations on that endpoint instead of OpenRouter, so several servers (or ports)
