@@ -341,6 +341,13 @@ return [
         ],
     ],
 
+    // ---- MCP (Model Context Protocol, POST /mcp) ----------------------------
+    // Streamable HTTP MCP endpoint authenticated with the same Bearer token.
+    // On by default, also when this section is missing; set 'enabled' => false to disable /mcp.
+    'mcp' => [
+        'enabled' => true,
+    ],
+
     // ---- Misc -------------------------------------------------------------
     'debug' => false,                           // include upstream error detail in responses
     'log_file' => __DIR__ . '/storage/relay.log', // set to null to disable logging

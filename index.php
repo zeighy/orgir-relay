@@ -14,6 +14,7 @@ declare(strict_types=1);
  *   GET  /images/{file}     download a saved image
  *   POST /speech            text to speech (mp3) via OpenRouter, e.g. elevenlabs/eleven-v4; "async": true returns 202 + job id
  *   GET  /audio/{file}      download a saved speech file
+ *   POST /mcp               Model Context Protocol (Streamable HTTP) endpoint using the same Bearer token
  */
 
 define('RELAY_APP', true);
@@ -29,10 +30,24 @@ if ($strayOutput !== '' || !function_exists('moderation_check')) {
         . ': ' . json_encode(mb_substr($strayOutput, 0, 60)));
 }
 
+final class RelayResponseException extends RuntimeException
+{
+    public function __construct(public readonly int $status, public readonly array $body)
+    {
+        parent::__construct((string)($body['error']['message'] ?? ''));
+    }
+}
+
 // Turn uncaught errors (e.g. a missing PHP extension) into a logged JSON 500 instead of an empty response.
 set_exception_handler(function (Throwable $e) use ($config): void {
     log_line($config, 'ERROR ' . get_class($e) . ': ' . $e->getMessage() . ' at ' . basename($e->getFile()) . ':' . $e->getLine());
     $extra = !empty($config['debug']) ? ['detail' => $e->getMessage()] : [];
+    if (!empty($GLOBALS['relay_mcp_ctx']) && !isset($GLOBALS['relay_job_ctx'])) {
+        $id = $GLOBALS['relay_mcp_ctx']['id'] ?? null;
+        unset($GLOBALS['relay_mcp_ctx']);
+        $msg = 'Internal server error.' . (!empty($extra['detail']) ? ' ' . $extra['detail'] : '');
+        mcp_send_json(200, mcp_rpc_error($id, -32603, $msg));
+    }
     fail(500, 'server_error', 'Internal server error.', $extra);
 });
 
@@ -45,6 +60,9 @@ function respond(int $status, array $body): never
     if (isset($GLOBALS['relay_job_ctx'])) { // running as a detached async job: store the result instead
         job_finish($status, $body);
         exit;
+    }
+    if (!empty($GLOBALS['relay_mcp_ctx']['capture'])) {
+        throw new RelayResponseException($status, $body);
     }
     http_response_code($status);
     header('Content-Type: application/json');
@@ -640,15 +658,24 @@ function job_finish(int $status, array $body): void
     ]);
 }
 
-/** Sends the 202 response, closes the connection, and lets the script keep running. */
+/** Sends the 202 response (or HTTP 200 JSON-RPC for MCP), closes the connection, and lets the script keep running. */
 function detach_with_response(int $status, array $body, int $retryAfter): void
 {
+    if (!empty($GLOBALS['relay_mcp_ctx']['on_detach'])) {
+        $body = ($GLOBALS['relay_mcp_ctx']['on_detach'])($body);
+        unset($GLOBALS['relay_mcp_ctx']);
+        $status = 200;
+        $retryAfter = 0;
+    }
     $json = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     ignore_user_abort(true);
     http_response_code($status);
     header('Content-Type: application/json');
     header('Cache-Control: no-store');
-    header('Retry-After: ' . $retryAfter);
+    header('X-Content-Type-Options: nosniff');
+    if ($retryAfter > 0) {
+        header('Retry-After: ' . $retryAfter);
+    }
     header('Content-Length: ' . strlen($json));
     header('Connection: close');
     echo $json;
@@ -1397,6 +1424,44 @@ function howto_page(array $config): never
 
 SPEECH;
     }
+    $mcpHtml = '';
+    if (mcp_enabled($config)) {
+        $mcpTools = '<li><code>list_models</code>: list the image models, local models, aspect ratios, limits'
+            . (!empty($config['speech']['enabled']) ? ' and speech options' : '') . ' your token may use.</li>'
+            . '<li><code>generate_image</code>: generate or edit images (<code>prompt</code>, optional <code>model</code>, <code>n</code>, <code>aspect_ratio</code>, <code>quality</code>, <code>input_images</code>, <code>async</code>, <code>response_mode</code>). Returns images inline along with saved <code>file</code> names (pass back in <code>input_images</code> for iterative edits) and download URLs.</li>';
+        if (enhance_config($config)['enabled']) {
+            $mcpTools .= '<li><code>enhance_prompt</code>: rewrite a basic image prompt into a richer one without generating an image (<code>prompt</code>, optional <code>aspect_ratio</code>, <code>reference_images</code>).</li>';
+        }
+        if (!empty($config['speech']['enabled'])) {
+            $mcpTools .= '<li><code>generate_speech</code>: convert text to mp3 speech (<code>input</code>, optional <code>model</code>, <code>voice</code>, <code>async</code>, <code>response_mode</code>, <code>speed</code>, <code>elevenlabs</code>).</li>';
+        }
+        $mcpTools .= '<li><code>get_job</code>: poll an async <code>job_id</code> until <code>done</code> and retrieve the generated image(s)'
+            . (!empty($config['speech']['enabled']) ? ' or audio' : '') . '.</li>';
+        $mcpHtml = <<<MCP
+<h2>MCP (Model Context Protocol)</h2>
+<p>This relay exposes a Streamable HTTP MCP endpoint at <code>$u/mcp</code> using the same <code>Authorization: Bearer &lt;token&gt;</code> header (same token limits, allowed models, daily budget and moderation rules).</p>
+<p>Claude Code:</p>
+<pre>claude mcp add --transport http image-relay $u/mcp --header "Authorization: Bearer \$TOKEN"</pre>
+<p>Generic MCP client JSON config (Claude Code <code>.mcp.json</code>, Cursor, Windsurf, etc.):</p>
+<pre>{
+  "mcpServers": {
+    "image-relay": {
+      "type": "http",
+      "url": "$u/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN"
+      }
+    }
+  }
+}</pre>
+<p>Available MCP tools:</p>
+<ul>
+$mcpTools
+</ul>
+<p>For slow/local models, multiple images or long speech, pass <code>"async": true</code> and poll with <code>get_job</code> so client tool timeouts are not hit. Only generation, enhancement and speech tool calls count against your rate limit (MCP handshakes, <code>list_models</code> and <code>get_job</code> do not).</p>
+
+MCP;
+    }
     $body = <<<HTML
 <h1>Image relay: how to generate images and speech</h1>
 <p class="mut">Every call except this page needs your API token: <code>Authorization: Bearer &lt;token&gt;</code>.</p>
@@ -1432,7 +1497,7 @@ SPEECH;
 <pre>curl -o out.png $u/images/&lt;file&gt; -H "Authorization: Bearer \$TOKEN"</pre>
 <p>Without <code>async</code> the same result comes back directly, but generation can take minutes and proxies may time out, so prefer async. Images are kept for 24 hours.</p>
 
-$speechHtml<h2>Errors</h2>
+$speechHtml$mcpHtml<h2>Errors</h2>
 <p>Failures return <code>{"ok":false,"error":{"code":...,"message":...}}</code>. Common codes: <code>unauthorized</code>, <code>model_not_allowed</code>, <code>rate_limited</code> (wait <code>retry_after</code> seconds), <code>invalid_input_images</code>, <code>no_image</code> (no image was produced; rephrase and retry), <code>input_too_long</code> / <code>invalid_voice</code> (speech) and <code>upstream_error</code> (the provider failed or timed out; resubmit once).</p>
 HTML;
     history_html('How to generate images and speech', $body);
@@ -1556,51 +1621,12 @@ function enhance_config(array $config): array
     ];
 }
 
-// ------------------------------------------------------------------ routing
+// ------------------------------------------------------------------ core API handlers (shared by REST and /mcp)
 
-$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-$path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
-$base = base_path();
-if ($base !== '' && str_starts_with($path, $base)) {
-    $path = substr($path, strlen($base));
-}
-$path = '/' . trim(preg_replace('#^/index\.php#', '', $path), '/');
-protect_storage($config);
-
-if ($path === '/health' && ($method === 'GET' || $method === 'HEAD')) {
-    respond(200, ['ok' => true, 'status' => 'up']);
-}
-
-if ($path === '/howto' && ($method === 'GET' || $method === 'HEAD')) {
-    howto_page($config);
-}
-
-// Debug pages: the outer page needs no token; the form inside (?ui=1) and every API call the browser then makes
-// go through the normal token check.
-if ($path === '/live_test_page_99' && ($method === 'GET' || $method === 'HEAD')) {
-    require __DIR__ . '/test.php';
-    exit;
-}
-
-// Same for the speech variant.
-if ($path === '/live_test_page_89' && ($method === 'GET' || $method === 'HEAD')) {
-    require __DIR__ . '/test_speech.php';
-    exit;
-}
-
-if ($path === '/history' || str_starts_with($path, '/history/')) {
-    history_handle($config, $method, $path); // separate viewer tokens; never uses API tokens
-}
-
-[$label, $tokenCfg] = authenticate($config);
-if ($method === 'POST') { // only generation is limited; polling jobs / fetching results must never be starved
-    rate_limit($config, $label, $tokenCfg);
-}
-
-// ---- GET /models
-if ($path === '/models' && $method === 'GET') {
+function handle_models(array $config, array $tokenCfg): array
+{
     $img = $config['images'];
-    respond(200, [
+    return [
         'ok' => true,
         'default_model' => $img['default_model'],
         'models' => allowed_models($config, $tokenCfg) ?: 'any',
@@ -1623,18 +1649,14 @@ if ($path === '/models' && $method === 'GET') {
         'max_input_length' => $config['speech']['max_input_length'],
         'response_modes' => ['url', 'base64', 'both'],
         'format' => 'mp3',
-    ]] : []));
+    ]] : []);
 }
 
-// ---- POST /enhance
-if ($path === '/enhance' && $method === 'POST') {
+function handle_enhance(array $config, string $label, array $tokenCfg, array $body): never
+{
     $en = enhance_config($config);
     if (!$en['enabled']) {
         fail(404, 'not_found', 'Unknown endpoint.');
-    }
-    $body = json_decode(file_get_contents('php://input') ?: '', true);
-    if (!is_array($body)) {
-        fail(400, 'invalid_json', 'Request body must be a JSON object.');
     }
     foreach (['prompt', 'aspect_ratio'] as $field) {
         if (isset($body[$field]) && !is_string($body[$field])) {
@@ -1739,9 +1761,9 @@ if ($path === '/enhance' && $method === 'POST') {
     respond(200, ['ok' => true, 'model' => $model, 'prompt' => $text, 'cost' => $cost]);
 }
 
-// ---- GET /jobs/{id}
-if ($method === 'GET' && preg_match('#^/jobs/([a-f0-9]{32})$#', $path, $m)) {
-    $file = jobs_dir($config) . '/' . $m[1] . '.json';
+function handle_job_status(array $config, string $label, string $jobId): never
+{
+    $file = jobs_dir($config) . '/' . $jobId . '.json';
     $job = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
     if (!is_array($job) || ($job['label'] ?? null) !== $label) {
         fail(404, 'job_not_found', 'Job not found or expired.');
@@ -1754,59 +1776,17 @@ if ($method === 'GET' && preg_match('#^/jobs/([a-f0-9]{32})$#', $path, $m)) {
             fail(500, 'job_lost', 'The job did not finish and was abandoned.');
         }
         header('Retry-After: ' . $wait);
-        respond(200, ['ok' => true, 'job_id' => $m[1], 'status' => $job['status'], 'elapsed_seconds' => $age,
+        respond(200, ['ok' => true, 'job_id' => $jobId, 'status' => $job['status'], 'elapsed_seconds' => $age,
             'check_back_seconds' => $wait]);
     }
-    respond(200, ['job_id' => $m[1], 'status' => $job['status'], 'http_status' => $job['http_status']]
+    respond(200, ['job_id' => $jobId, 'status' => $job['status'], 'http_status' => $job['http_status']]
         + (array)$job['result']);
 }
 
-// ---- GET /images/{file}
-if ($method === 'GET' && preg_match('#^/images/([a-f0-9]{32}\.(?:png|jpg|webp|gif))$#', $path, $m)) {
-    $file = $config['output']['storage_dir'] . '/' . $m[1];
-    if (!is_file($file) || !owner_ok($file, $label)) {
-        fail(404, 'not_found', 'Image not found or expired.');
-    }
-    $types = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'webp' => 'image/webp', 'gif' => 'image/gif'];
-    header('Content-Type: ' . $types[pathinfo($file, PATHINFO_EXTENSION)]);
-    header('Content-Length: ' . filesize($file));
-    header('X-Content-Type-Options: nosniff');
-    readfile($file);
-    exit;
-}
-
-// ---- POST /generate
-if ($path === '/generate' && $method === 'POST') {
+function handle_generate(array $config, string $label, array $tokenCfg, array $body, array $uploads = []): never
+{
     $img = $config['images'];
     $out = $config['output'];
-
-    $ctype = strtolower($_SERVER['CONTENT_TYPE'] ?? '');
-    $uploads = [];
-    if (str_starts_with($ctype, 'multipart/form-data')) {
-        // PHP silently drops the whole body when it exceeds post_max_size.
-        if (!$_POST && !$_FILES && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
-            fail(413, 'request_too_large', 'Request exceeds the server post_max_size ('
-                . ini_get('post_max_size') . ').');
-        }
-        $body = $_POST;
-        if (isset($body['n']) && is_string($body['n']) && ctype_digit($body['n'])) {
-            $body['n'] = (int)$body['n'];
-        }
-        foreach (['model', 'aspect_ratio', 'response_mode', 'quality'] as $field) {
-            if (($body[$field] ?? null) === '') {
-                unset($body[$field]); // empty form field = use the default
-            }
-        }
-        if ($_FILES && !$img['allow_input_images']) {
-            fail(422, 'invalid_input_images', 'Input images are not allowed.');
-        }
-        $uploads = uploaded_images($config);
-    } else {
-        $body = json_decode(file_get_contents('php://input') ?: '', true);
-        if (!is_array($body)) {
-            fail(400, 'invalid_json', 'Request body must be a JSON object (or use multipart/form-data).');
-        }
-    }
 
     foreach (['prompt', 'model', 'aspect_ratio', 'response_mode', 'quality'] as $field) {
         if (isset($body[$field]) && !is_string($body[$field])) {
@@ -2300,7 +2280,6 @@ if ($path === '/generate' && $method === 'POST') {
         fail(502, 'no_image', 'The model returned no image.');
     }
 
-
     $images = [];
     foreach ($results as $dataUrl) {
         $item = [];
@@ -2354,28 +2333,11 @@ if ($path === '/generate' && $method === 'POST') {
     ]);
 }
 
-// ---- GET /audio/{file}
-if ($method === 'GET' && preg_match('#^/audio/([a-f0-9]{32}\.mp3)$#', $path, $m)) {
-    $file = ($config['output']['audio_dir'] ?? '') . '/' . $m[1];
-    if (!is_file($file) || !owner_ok($file, $label)) {
-        fail(404, 'not_found', 'Audio not found or expired.');
-    }
-    header('Content-Type: audio/mpeg');
-    header('Content-Length: ' . filesize($file));
-    header('X-Content-Type-Options: nosniff');
-    readfile($file);
-    exit;
-}
-
-// ---- POST /speech
-if ($path === '/speech' && $method === 'POST') {
+function handle_speech(array $config, string $label, array $tokenCfg, array $body): never
+{
     $sp = $config['speech'] ?? [];
     if (empty($sp['enabled'])) {
         fail(404, 'not_found', 'Unknown endpoint.');
-    }
-    $body = json_decode(file_get_contents('php://input') ?: '', true);
-    if (!is_array($body)) {
-        fail(400, 'invalid_json', 'Request body must be a JSON object.');
     }
     foreach (['input', 'text', 'model', 'voice', 'response_mode'] as $field) {
         if (isset($body[$field]) && !is_string($body[$field])) {
@@ -2539,6 +2501,747 @@ if ($path === '/speech' && $method === 'POST') {
         'note' => $mode === 'base64' ? null : 'Audio URLs require the same Authorization header and expire after '
             . $config['output']['retention_hours'] . 'h.',
     ]);
+}
+
+// ------------------------------------------------------------------ MCP (Model Context Protocol, Streamable HTTP)
+
+const MCP_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+
+final class McpRpcErrorException extends RuntimeException
+{
+    public function __construct(public readonly int $rpcCode, string $message)
+    {
+        parent::__construct($message);
+    }
+}
+
+function mcp_enabled(array $config): bool
+{
+    return (bool)($config['mcp']['enabled'] ?? true);
+}
+
+function mcp_json(mixed $data): string
+{
+    return (string)json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+}
+
+function mcp_rpc_result(string|int|null $id, mixed $result): array
+{
+    return ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result];
+}
+
+function mcp_rpc_error(string|int|null $id, int $code, string $message, mixed $data = null): array
+{
+    $err = ['code' => $code, 'message' => $message];
+    if ($data !== null) {
+        $err['data'] = $data;
+    }
+    return ['jsonrpc' => '2.0', 'id' => $id, 'error' => $err];
+}
+
+function mcp_send_json(int $status, array $body): never
+{
+    if (!headers_sent()) {
+        header_remove('Retry-After');
+    }
+    http_response_code($status);
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    echo mcp_json($body);
+    exit;
+}
+
+function mcp_server_instructions(array $config): string
+{
+    $parts = [
+        'OpenRouter Image Relay MCP server. Call list_models first if you need to see allowed models, local models, aspect ratios, or limits.',
+        'Use generate_image to generate or edit images. For iterative edits, pass a previously generated image "file" name in input_images.',
+        'For slow or local models, or multiple images, pass async: true and poll get_job after check_back_seconds.',
+    ];
+    if (enhance_config($config)['enabled']) {
+        $parts[] = 'Use enhance_prompt to refine a short image prompt before generating.';
+    }
+    if (!empty($config['speech']['enabled'])) {
+        $parts[] = 'Use generate_speech to convert text to mp3 audio (use async: true for long texts).';
+    }
+    return implode(' ', $parts);
+}
+
+function mcp_tools_list(array $config, array $tokenCfg): array
+{
+    $img = $config['images'];
+    $allowed = allowed_models($config, $tokenCfg);
+    $localInfo = local_model_info($config, $tokenCfg);
+    $ratios = (array)($img['allowed_aspect_ratios'] ?? []);
+    $maxN = (int)$img['max_images_per_request'];
+    $maxIn = (int)$img['max_input_images'];
+
+    $tools = [];
+
+    $tools[] = [
+        'name' => 'list_models',
+        'description' => 'List the image models, local models, aspect ratios, limits, and speech options available to your API token.',
+        'inputSchema' => [
+            'type' => 'object',
+            'properties' => (object)[],
+            'additionalProperties' => false,
+        ],
+        'annotations' => [
+            'readOnlyHint' => true,
+            'destructiveHint' => false,
+            'idempotentHint' => true,
+            'openWorldHint' => false,
+        ],
+    ];
+
+    $genProps = [
+        'prompt' => [
+            'type' => 'string',
+            'description' => 'Text description of the image to generate, or edit instructions when input_images are provided.',
+        ],
+        'model' => [
+            'type' => 'string',
+            'description' => 'Model ID from list_models. Defaults to ' . $img['default_model'] . '.',
+        ] + ($allowed ? ['enum' => $allowed] : []),
+        'n' => [
+            'type' => 'integer',
+            'minimum' => 1,
+            'maximum' => $maxN,
+            'description' => "Number of images to generate (1-$maxN, default 1).",
+        ],
+        'aspect_ratio' => [
+            'type' => 'string',
+            'description' => 'Output aspect ratio (e.g. 1:1, 16:9). Omit for model default.',
+        ] + ($ratios ? ['enum' => $ratios] : []),
+    ];
+
+    $qualities = [];
+    foreach ($localInfo as $li) {
+        foreach ((array)($li['quality'] ?? []) as $q) {
+            $qualities[$q] = true;
+        }
+    }
+    if ($qualities) {
+        $genProps['quality'] = [
+            'type' => 'string',
+            'enum' => array_keys($qualities),
+            'description' => 'Quality preset for local models (ignored by OpenRouter models).',
+        ];
+    }
+
+    if (!empty($img['allow_input_images'])) {
+        $refKinds = 'previously generated relay image filename (e.g. abc123...png), data:image/...;base64,... URL, raw base64'
+            . (!empty($img['allow_input_image_urls']) ? ', or an https:// image URL' : '');
+        $genProps['input_images'] = [
+            'type' => 'array',
+            'items' => ['type' => 'string'],
+            'maxItems' => $maxIn,
+            'description' => "Up to $maxIn reference images for edits/variations: $refKinds.",
+        ];
+    }
+
+    $genProps['async'] = [
+        'type' => 'boolean',
+        'description' => 'If true, return a job_id immediately and generate in the background (recommended for slow/local models or n > 1). Poll with get_job.',
+    ];
+    $genProps['response_mode'] = [
+        'type' => 'string',
+        'enum' => ['url', 'base64', 'both'],
+        'description' => 'Output mode. Sync defaults to "both" (saves file and returns image inline); "url" returns file/URL metadata only without embedding image data; "base64" embeds image without saving a file.',
+    ];
+
+    $tools[] = [
+        'name' => 'generate_image',
+        'description' => 'Generate or edit image(s) through the relay. Returns generated images inline along with saved file names (reusable in input_images) and authenticated download URLs. Use async: true + get_job for slow/local models or multiple images.',
+        'inputSchema' => [
+            'type' => 'object',
+            'properties' => (object)$genProps,
+            'required' => ['prompt'],
+            'additionalProperties' => false,
+        ],
+        'annotations' => [
+            'readOnlyHint' => false,
+            'destructiveHint' => false,
+            'idempotentHint' => false,
+            'openWorldHint' => true,
+        ],
+    ];
+
+    if (enhance_config($config)['enabled']) {
+        $enhProps = [
+            'prompt' => [
+                'type' => 'string',
+                'description' => 'Basic image prompt to rewrite into a clearer, richer prompt.',
+            ],
+            'aspect_ratio' => [
+                'type' => 'string',
+                'description' => 'Optional target aspect ratio to compose for.',
+            ] + ($ratios ? ['enum' => $ratios] : []),
+            'reference_images' => [
+                'type' => 'integer',
+                'minimum' => 0,
+                'description' => 'Number of reference images that will be sent with this prompt (0 if none).',
+            ],
+        ];
+        $tools[] = [
+            'name' => 'enhance_prompt',
+            'description' => 'Rewrite a basic image prompt into a clearer, more detailed image prompt without generating an image.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => (object)$enhProps,
+                'required' => ['prompt'],
+                'additionalProperties' => false,
+            ],
+            'annotations' => [
+                'readOnlyHint' => true,
+                'destructiveHint' => false,
+                'idempotentHint' => false,
+                'openWorldHint' => true,
+            ],
+        ];
+    }
+
+    if (!empty($config['speech']['enabled'])) {
+        $sp = $config['speech'];
+        $spAllowed = array_values(array_filter(
+            allowed_models(['images' => ['allowed_models' => $sp['allowed_models'] ?? []]], $tokenCfg)
+        ));
+        $spProps = [
+            'input' => [
+                'type' => 'string',
+                'description' => 'Text to speak (output is mp3). Eleven v4 supports audio tags such as [whispering], [cheerfully], [laughs].',
+            ],
+            'model' => [
+                'type' => 'string',
+                'description' => 'Speech model ID from list_models. Defaults to ' . $sp['default_model'] . '.',
+            ] + ($spAllowed ? ['enum' => $spAllowed] : []),
+            'voice' => [
+                'type' => 'string',
+                'description' => 'Premade ElevenLabs voice name (e.g. george, sarah, adam, alice, bella, brian, charlie, daniel, jessica, roger, will) or voice ID. Defaults to ' . $sp['default_voice'] . '.',
+            ],
+            'async' => [
+                'type' => 'boolean',
+                'description' => 'If true, return a job_id immediately and generate in the background (recommended for long texts). Poll with get_job.',
+            ],
+            'response_mode' => [
+                'type' => 'string',
+                'enum' => ['url', 'base64', 'both'],
+                'description' => 'Output mode: "url" (default, saves mp3 and returns download URL), "base64" (embeds audio inline), or "both".',
+            ],
+            'speed' => [
+                'type' => 'number',
+                'description' => 'Playback speed (0.7-1.2) on models that support it. Omit for Eleven v4 models.',
+            ],
+            'elevenlabs' => [
+                'type' => 'object',
+                'description' => 'Optional ElevenLabs options: seed, language_code, previous_text, next_text, voice_settings (stability, similarity_boost, style, use_speaker_boost).',
+            ],
+        ];
+        $tools[] = [
+            'name' => 'generate_speech',
+            'description' => 'Convert text to speech (mp3) via OpenRouter. Returns a download URL (and/or inline audio when response_mode is base64 or both). Use async: true + get_job for long texts.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => (object)$spProps,
+                'required' => ['input'],
+                'additionalProperties' => false,
+            ],
+            'annotations' => [
+                'readOnlyHint' => false,
+                'destructiveHint' => false,
+                'idempotentHint' => false,
+                'openWorldHint' => true,
+            ],
+        ];
+    }
+
+    $jobProps = [
+        'job_id' => [
+            'type' => 'string',
+            'description' => 'The 32-character hex job_id returned by an async generate_image or generate_speech call.',
+        ],
+        'include_image' => [
+            'type' => 'boolean',
+            'description' => 'For completed image jobs, include generated image(s) inline as image content (default true).',
+        ],
+    ];
+    if (!empty($config['speech']['enabled'])) {
+        $jobProps['include_audio'] = [
+            'type' => 'boolean',
+            'description' => 'For completed speech jobs, include generated mp3 inline as audio content (default false).',
+        ];
+    }
+    $tools[] = [
+        'name' => 'get_job',
+        'description' => 'Check the status of an async image or speech job (screening, running, done, rejected, failed) and retrieve its result when done.',
+        'inputSchema' => [
+            'type' => 'object',
+            'properties' => (object)$jobProps,
+            'required' => ['job_id'],
+            'additionalProperties' => false,
+        ],
+        'annotations' => [
+            'readOnlyHint' => true,
+            'destructiveHint' => false,
+            'idempotentHint' => true,
+            'openWorldHint' => false,
+        ],
+    ];
+
+    return $tools;
+}
+
+function mcp_tool_error(array $body): array
+{
+    return [
+        'content' => [
+            ['type' => 'text', 'text' => mcp_json($body['error'] ?? $body)],
+        ],
+        'isError' => true,
+    ];
+}
+
+function mcp_format_image_result(array $body, bool $includeImage = true, ?array $config = null, ?string $label = null): array
+{
+    $meta = $body;
+    $imageBlocks = [];
+    foreach ($meta['images'] ?? [] as $i => $im) {
+        if (!is_array($im)) {
+            continue;
+        }
+        $b64 = $im['base64'] ?? null;
+        $mime = (string)($im['mime_type'] ?? 'image/png');
+        unset($meta['images'][$i]['base64']);
+        if (!$includeImage) {
+            continue;
+        }
+        if (is_string($b64) && $b64 !== '') {
+            $imageBlocks[] = ['type' => 'image', 'data' => $b64, 'mimeType' => $mime];
+        } elseif ($config !== null && $label !== null && is_string($im['file'] ?? null)
+            && preg_match('/^[a-f0-9]{32}\.(png|jpg|webp|gif)$/', $im['file'], $fm)) {
+            $file = $config['output']['storage_dir'] . '/' . $im['file'];
+            if (is_file($file) && owner_ok($file, $label)) {
+                $bin = @file_get_contents($file);
+                if (is_string($bin) && $bin !== '') {
+                    $types = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'webp' => 'image/webp', 'gif' => 'image/gif'];
+                    $imageBlocks[] = ['type' => 'image', 'data' => base64_encode($bin), 'mimeType' => $types[$fm[1]]];
+                }
+            }
+        }
+    }
+    $content = [['type' => 'text', 'text' => mcp_json($meta)]];
+    foreach ($imageBlocks as $blk) {
+        $content[] = $blk;
+    }
+    return ['content' => $content, 'isError' => false];
+}
+
+function mcp_format_speech_result(array $body, bool $includeAudio = false, ?array $config = null, ?string $label = null): array
+{
+    $meta = $body;
+    $audioBlocks = [];
+    if (isset($meta['audio']) && is_array($meta['audio'])) {
+        $b64 = $meta['audio']['base64'] ?? null;
+        $mime = (string)($meta['audio']['mime_type'] ?? 'audio/mpeg');
+        unset($meta['audio']['base64']);
+        if (is_string($b64) && $b64 !== '') {
+            $audioBlocks[] = ['type' => 'audio', 'data' => $b64, 'mimeType' => $mime];
+        } elseif ($includeAudio && $config !== null && $label !== null && is_string($meta['audio']['file'] ?? null)
+            && preg_match('/^[a-f0-9]{32}\.mp3$/', $meta['audio']['file'])) {
+            $file = ($config['output']['audio_dir'] ?? '') . '/' . $meta['audio']['file'];
+            if (is_file($file) && owner_ok($file, $label)) {
+                $bin = @file_get_contents($file);
+                if (is_string($bin) && $bin !== '') {
+                    $audioBlocks[] = ['type' => 'audio', 'data' => base64_encode($bin), 'mimeType' => 'audio/mpeg'];
+                }
+            }
+        }
+    }
+    $content = [['type' => 'text', 'text' => mcp_json($meta)]];
+    foreach ($audioBlocks as $blk) {
+        $content[] = $blk;
+    }
+    return ['content' => $content, 'isError' => false];
+}
+
+function mcp_format_job_result(array $body, array $config, string $label, bool $includeImage, bool $includeAudio): array
+{
+    $status = (string)($body['status'] ?? '');
+    if (in_array($status, ['running', 'screening'], true)) {
+        return ['content' => [['type' => 'text', 'text' => mcp_json($body)]], 'isError' => false];
+    }
+    if (empty($body['ok'])) {
+        return ['content' => [['type' => 'text', 'text' => mcp_json($body)]], 'isError' => true];
+    }
+    if (isset($body['images'])) {
+        return mcp_format_image_result($body, $includeImage, $config, $label);
+    }
+    if (isset($body['audio'])) {
+        return mcp_format_speech_result($body, $includeAudio, $config, $label);
+    }
+    return ['content' => [['type' => 'text', 'text' => mcp_json($body)]], 'isError' => false];
+}
+
+function mcp_call_tool(array $config, string $label, array $tokenCfg, string $name, array $args, string|int|null $rpcId, bool $isBatch): array
+{
+    if ($name === 'list_models') {
+        return [
+            'content' => [['type' => 'text', 'text' => mcp_json(handle_models($config, $tokenCfg))]],
+            'isError' => false,
+        ];
+    }
+
+    $known = ['generate_image', 'get_job'];
+    if (enhance_config($config)['enabled']) {
+        $known[] = 'enhance_prompt';
+    }
+    if (!empty($config['speech']['enabled'])) {
+        $known[] = 'generate_speech';
+    }
+    if (!in_array($name, $known, true)) {
+        throw new McpRpcErrorException(-32602, "Unknown tool: $name");
+    }
+
+    $onDetach = $isBatch ? null : function (array $accept) use ($rpcId): array {
+        $wait = (int)($accept['check_back_seconds'] ?? 30);
+        $jobId = (string)($accept['job_id'] ?? '');
+        $accept['note'] = (($accept['status'] ?? '') === 'screening' ? 'The request is being checked.' : 'Job is running.')
+            . " Check back in $wait seconds by calling get_job with job_id \"$jobId\".";
+        return mcp_rpc_result($rpcId, [
+            'content' => [['type' => 'text', 'text' => mcp_json($accept)]],
+            'isError' => false,
+        ]);
+    };
+
+    $GLOBALS['relay_mcp_ctx'] = ['id' => $rpcId, 'capture' => true, 'on_detach' => $onDetach];
+    try {
+        if ($name === 'get_job') {
+            $jobId = $args['job_id'] ?? '';
+            if (!is_string($jobId) || !preg_match('/^[a-f0-9]{32}$/', $jobId)) {
+                fail(422, 'invalid_job_id', '"job_id" must be a 32-character hex job id.');
+            }
+            handle_job_status($config, $label, $jobId);
+        }
+
+        // Only generation / enhancement / speech consume the token's rate limit, matching the REST API.
+        rate_limit($config, $label, $tokenCfg);
+
+        if ($name === 'enhance_prompt') {
+            handle_enhance($config, $label, $tokenCfg, $args);
+        }
+
+        if ($name === 'generate_image') {
+            $async = filter_var($args['async'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            if ($async && $isBatch) {
+                fail(400, 'async_not_in_batch', 'async: true cannot be used inside a JSON-RPC batch request.');
+            }
+            if (!isset($args['response_mode'])) {
+                if ($async) {
+                    $args['response_mode'] = (string)$config['output']['default_mode'];
+                } else {
+                    $args['response_mode'] = ($config['output']['default_mode'] ?? 'url') === 'base64' ? 'base64' : 'both';
+                }
+            }
+            handle_generate($config, $label, $tokenCfg, $args, []);
+        }
+
+        if ($name === 'generate_speech') {
+            $async = filter_var($args['async'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            if ($async && $isBatch) {
+                fail(400, 'async_not_in_batch', 'async: true cannot be used inside a JSON-RPC batch request.');
+            }
+            handle_speech($config, $label, $tokenCfg, $args);
+        }
+    } catch (RelayResponseException $e) {
+        if (!headers_sent()) {
+            header_remove('Retry-After');
+        }
+        if ($e->status >= 400 || empty($e->body['ok'])) {
+            return mcp_tool_error($e->body);
+        }
+        if ($name === 'generate_image') {
+            $includeImage = ($args['response_mode'] ?? 'both') !== 'url';
+            return mcp_format_image_result($e->body, $includeImage, $config, $label);
+        }
+        if ($name === 'generate_speech') {
+            return mcp_format_speech_result($e->body, false, $config, $label);
+        }
+        if ($name === 'get_job') {
+            $includeImage = isset($args['include_image']) ? filter_var($args['include_image'], FILTER_VALIDATE_BOOLEAN) : true;
+            $includeAudio = isset($args['include_audio']) ? filter_var($args['include_audio'], FILTER_VALIDATE_BOOLEAN) : false;
+            return mcp_format_job_result($e->body, $config, $label, $includeImage, $includeAudio);
+        }
+        return ['content' => [['type' => 'text', 'text' => mcp_json($e->body)]], 'isError' => false];
+    } finally {
+        unset($GLOBALS['relay_mcp_ctx']);
+    }
+    return ['content' => [['type' => 'text', 'text' => '{}']], 'isError' => false];
+}
+
+/** Dispatches one JSON-RPC 2.0 message. Returns a response array, or null for notifications / client responses. */
+function mcp_dispatch_message(array $config, string $label, array $tokenCfg, mixed $msg, bool $isBatch): ?array
+{
+    if (!is_array($msg) || array_is_list($msg) || ($msg['jsonrpc'] ?? null) !== '2.0') {
+        return mcp_rpc_error(null, -32600, 'Invalid Request.');
+    }
+    $hasId = array_key_exists('id', $msg);
+    $id = $msg['id'] ?? null;
+    if ($hasId && !is_string($id) && !is_int($id) && $id !== null) {
+        return mcp_rpc_error(null, -32600, 'Invalid Request: "id" must be a string, integer, or null.');
+    }
+    // Client-sent JSON-RPC responses carry "result" or "error" without "method": ignore per Streamable HTTP spec.
+    if (!isset($msg['method']) && (array_key_exists('result', $msg) || array_key_exists('error', $msg))) {
+        return null;
+    }
+    if (!isset($msg['method']) || !is_string($msg['method']) || $msg['method'] === '') {
+        return $hasId ? mcp_rpc_error($id, -32600, 'Invalid Request: "method" must be a non-empty string.') : null;
+    }
+    $rpcMethod = $msg['method'];
+    $params = $msg['params'] ?? [];
+    if (!is_array($params)) {
+        return $hasId ? mcp_rpc_error($id, -32602, 'Invalid params: "params" must be an object.') : null;
+    }
+
+    // Notifications (no "id"): never reply.
+    if (!$hasId) {
+        return null;
+    }
+
+    try {
+        if ($rpcMethod === 'initialize') {
+            $reqVer = is_string($params['protocolVersion'] ?? null) ? $params['protocolVersion'] : '';
+            $ver = in_array($reqVer, MCP_PROTOCOL_VERSIONS, true) ? $reqVer : MCP_PROTOCOL_VERSIONS[0];
+            return mcp_rpc_result($id, [
+                'protocolVersion' => $ver,
+                'capabilities' => [
+                    'tools' => ['listChanged' => false],
+                ],
+                'serverInfo' => [
+                    'name' => 'openrouter-image-relay',
+                    'version' => '1.0.0',
+                ],
+                'instructions' => mcp_server_instructions($config),
+            ]);
+        }
+
+        if ($rpcMethod === 'ping') {
+            return mcp_rpc_result($id, (object)[]);
+        }
+
+        if ($rpcMethod === 'tools/list') {
+            return mcp_rpc_result($id, ['tools' => mcp_tools_list($config, $tokenCfg)]);
+        }
+
+        if ($rpcMethod === 'tools/call') {
+            $name = $params['name'] ?? null;
+            $args = $params['arguments'] ?? [];
+            if (!is_string($name) || $name === '' || !is_array($args)) {
+                return mcp_rpc_error($id, -32602, 'Invalid params: "name" (string) is required and "arguments" must be an object.');
+            }
+            $result = mcp_call_tool($config, $label, $tokenCfg, $name, $args, $id, $isBatch);
+            return mcp_rpc_result($id, $result);
+        }
+
+        return mcp_rpc_error($id, -32601, "Method not found: $rpcMethod");
+    } catch (McpRpcErrorException $e) {
+        return mcp_rpc_error($id, $e->rpcCode, $e->getMessage());
+    }
+}
+
+function mcp_handle(array $config, string $method, string $label, array $tokenCfg): never
+{
+    if (!mcp_enabled($config)) {
+        fail(404, 'not_found', 'Unknown endpoint.');
+    }
+    if ($method !== 'POST') {
+        header('Allow: POST');
+        mcp_send_json(405, mcp_rpc_error(null, -32600, 'Method not allowed. Send JSON-RPC 2.0 requests via POST /mcp.'));
+    }
+
+    $raw = file_get_contents('php://input');
+    if ($raw === false || trim($raw) === '') {
+        mcp_send_json(400, mcp_rpc_error(null, -32700, 'Parse error: empty request body.'));
+    }
+    $decoded = json_decode($raw, true);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        mcp_send_json(400, mcp_rpc_error(null, -32700, 'Parse error: request body must be valid JSON.'));
+    }
+    if (!is_array($decoded) || $decoded === []) {
+        mcp_send_json(400, mcp_rpc_error(null, -32600, 'Invalid Request.'));
+    }
+
+    $GLOBALS['relay_mcp_ctx'] = ['id' => !array_is_list($decoded) ? ($decoded['id'] ?? null) : null];
+
+    if (!array_is_list($decoded)) {
+        $resp = mcp_dispatch_message($config, $label, $tokenCfg, $decoded, false);
+        unset($GLOBALS['relay_mcp_ctx']);
+        if ($resp === null) {
+            http_response_code(202);
+            header('Cache-Control: no-store');
+            header('X-Content-Type-Options: nosniff');
+            exit;
+        }
+        $httpStatus = isset($resp['error']['code']) && in_array($resp['error']['code'], [-32700, -32600], true) ? 400 : 200;
+        mcp_send_json($httpStatus, $resp);
+    }
+
+    $responses = [];
+    foreach ($decoded as $item) {
+        $resp = mcp_dispatch_message($config, $label, $tokenCfg, $item, true);
+        if ($resp !== null) {
+            $responses[] = $resp;
+        }
+    }
+    unset($GLOBALS['relay_mcp_ctx']);
+    if (!$responses) {
+        http_response_code(202);
+        header('Cache-Control: no-store');
+        header('X-Content-Type-Options: nosniff');
+        exit;
+    }
+    mcp_send_json(200, $responses);
+}
+
+// ------------------------------------------------------------------ routing
+
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+$base = base_path();
+if ($base !== '' && str_starts_with($path, $base)) {
+    $path = substr($path, strlen($base));
+}
+$path = '/' . trim(preg_replace('#^/index\.php#', '', $path), '/');
+protect_storage($config);
+
+if ($path === '/health' && ($method === 'GET' || $method === 'HEAD')) {
+    respond(200, ['ok' => true, 'status' => 'up']);
+}
+
+if ($path === '/howto' && ($method === 'GET' || $method === 'HEAD')) {
+    howto_page($config);
+}
+
+// Debug pages: the outer page needs no token; the form inside (?ui=1) and every API call the browser then makes
+// go through the normal token check.
+if ($path === '/live_test_page_99' && ($method === 'GET' || $method === 'HEAD')) {
+    require __DIR__ . '/test.php';
+    exit;
+}
+
+// Same for the speech variant.
+if ($path === '/live_test_page_89' && ($method === 'GET' || $method === 'HEAD')) {
+    require __DIR__ . '/test_speech.php';
+    exit;
+}
+
+if ($path === '/history' || str_starts_with($path, '/history/')) {
+    history_handle($config, $method, $path); // separate viewer tokens; never uses API tokens
+}
+
+[$label, $tokenCfg] = authenticate($config);
+
+// ---- /mcp (Streamable HTTP MCP endpoint; generation tools apply rate_limit internally)
+if ($path === '/mcp') {
+    mcp_handle($config, $method, $label, $tokenCfg);
+}
+
+if ($method === 'POST') { // only generation is limited; polling jobs / fetching results must never be starved
+    rate_limit($config, $label, $tokenCfg);
+}
+
+// ---- GET /models
+if ($path === '/models' && $method === 'GET') {
+    respond(200, handle_models($config, $tokenCfg));
+}
+
+// ---- POST /enhance
+if ($path === '/enhance' && $method === 'POST') {
+    if (!enhance_config($config)['enabled']) {
+        fail(404, 'not_found', 'Unknown endpoint.');
+    }
+    $body = json_decode(file_get_contents('php://input') ?: '', true);
+    if (!is_array($body)) {
+        fail(400, 'invalid_json', 'Request body must be a JSON object.');
+    }
+    handle_enhance($config, $label, $tokenCfg, $body);
+}
+
+// ---- GET /jobs/{id}
+if ($method === 'GET' && preg_match('#^/jobs/([a-f0-9]{32})$#', $path, $m)) {
+    handle_job_status($config, $label, $m[1]);
+}
+
+// ---- GET /images/{file}
+if ($method === 'GET' && preg_match('#^/images/([a-f0-9]{32}\.(?:png|jpg|webp|gif))$#', $path, $m)) {
+    $file = $config['output']['storage_dir'] . '/' . $m[1];
+    if (!is_file($file) || !owner_ok($file, $label)) {
+        fail(404, 'not_found', 'Image not found or expired.');
+    }
+    $types = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'webp' => 'image/webp', 'gif' => 'image/gif'];
+    header('Content-Type: ' . $types[pathinfo($file, PATHINFO_EXTENSION)]);
+    header('Content-Length: ' . filesize($file));
+    header('X-Content-Type-Options: nosniff');
+    readfile($file);
+    exit;
+}
+
+// ---- POST /generate
+if ($path === '/generate' && $method === 'POST') {
+    $img = $config['images'];
+    $ctype = strtolower($_SERVER['CONTENT_TYPE'] ?? '');
+    $uploads = [];
+    if (str_starts_with($ctype, 'multipart/form-data')) {
+        // PHP silently drops the whole body when it exceeds post_max_size.
+        if (!$_POST && !$_FILES && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+            fail(413, 'request_too_large', 'Request exceeds the server post_max_size ('
+                . ini_get('post_max_size') . ').');
+        }
+        $body = $_POST;
+        if (isset($body['n']) && is_string($body['n']) && ctype_digit($body['n'])) {
+            $body['n'] = (int)$body['n'];
+        }
+        foreach (['model', 'aspect_ratio', 'response_mode', 'quality'] as $field) {
+            if (($body[$field] ?? null) === '') {
+                unset($body[$field]); // empty form field = use the default
+            }
+        }
+        if ($_FILES && !$img['allow_input_images']) {
+            fail(422, 'invalid_input_images', 'Input images are not allowed.');
+        }
+        $uploads = uploaded_images($config);
+    } else {
+        $body = json_decode(file_get_contents('php://input') ?: '', true);
+        if (!is_array($body)) {
+            fail(400, 'invalid_json', 'Request body must be a JSON object (or use multipart/form-data).');
+        }
+    }
+    handle_generate($config, $label, $tokenCfg, $body, $uploads);
+}
+
+// ---- GET /audio/{file}
+if ($method === 'GET' && preg_match('#^/audio/([a-f0-9]{32}\.mp3)$#', $path, $m)) {
+    $file = ($config['output']['audio_dir'] ?? '') . '/' . $m[1];
+    if (!is_file($file) || !owner_ok($file, $label)) {
+        fail(404, 'not_found', 'Audio not found or expired.');
+    }
+    header('Content-Type: audio/mpeg');
+    header('Content-Length: ' . filesize($file));
+    header('X-Content-Type-Options: nosniff');
+    readfile($file);
+    exit;
+}
+
+// ---- POST /speech
+if ($path === '/speech' && $method === 'POST') {
+    if (empty($config['speech']['enabled'])) {
+        fail(404, 'not_found', 'Unknown endpoint.');
+    }
+    $body = json_decode(file_get_contents('php://input') ?: '', true);
+    if (!is_array($body)) {
+        fail(400, 'invalid_json', 'Request body must be a JSON object.');
+    }
+    handle_speech($config, $label, $tokenCfg, $body);
 }
 
 fail(404, 'not_found', 'Unknown endpoint.');

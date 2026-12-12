@@ -33,7 +33,8 @@ Optional: a URL prefix (`bin/nginx-conf.sh example.com /relay`), `--http` for pl
 | `GET /images/{file}` | yes | download saved image |
 | `POST /speech` | yes | text to speech (mp3): JSON `{input, model?, voice?, response_mode?, speed?, elevenlabs?}` |
 | `GET /audio/{file}` | yes | download saved speech |
-| `GET /howto` | no | human-readable usage guide (how to generate images and speech) |
+| `POST /mcp` | yes | Model Context Protocol (Streamable HTTP) endpoint exposing relay tools |
+| `GET /howto` | no | human-readable usage guide (how to generate images, speech and connect via MCP) |
 | `GET /history` | viewer token | unadvertised history viewer: prompts, results, cost and screening verdicts. Needs a separate viewer token (`php bin/make-token.php "viewer" --viewer`), set in `security.viewer_tokens`. Sign-in can be protected with Cloudflare Turnstile (`turnstile` in `config.php`) |
 | `GET /jobs/{id}` | yes (same token) | status/result of an async job |
 | `GET /live_test_page_99` | token entered in page | manual test page for image generation (`test.php`) |
@@ -147,4 +148,14 @@ Each endpoint has `base_url`, optional `api_key`, `models`, and may override any
 
 ```
 curl -X POST http://127.0.0.1:8080/speech -H "Authorization: Bearer imgr_..." -H "Content-Type: application/json" -d '{"input":"[cheerfully] Hello there!","voice":"sarah"}'
+```
+
+## MCP (Model Context Protocol)
+
+`POST /mcp` is a stateless Streamable HTTP MCP endpoint (protocol versions `2024-11-05` through `2025-11-25`) protected by the same `Authorization: Bearer <token>` header, rate limits, concurrency limits, daily budget, model restrictions and moderation rules as the REST API. It is on by default even if `config.php` has no `mcp` section; set `mcp.enabled` to `false` to disable it.
+
+Exposed tools (filtered dynamically by config and token permissions): `list_models`, `generate_image`, `enhance_prompt` (when `enhance.enabled`), `generate_speech` (when `speech.enabled`) and `get_job`. Only `generate_image`, `enhance_prompt` and `generate_speech` consume the token's rate limit; handshakes, `tools/list`, `list_models` and `get_job` polling do not. Use `async: true` with `get_job` for slow/local models or multiple images so MCP client timeouts are not hit.
+
+```bash
+claude mcp add --transport http image-relay http://127.0.0.1:8080/mcp --header "Authorization: Bearer imgr_..."
 ```
